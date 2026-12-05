@@ -27,7 +27,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # The release job creates/updates a GitHub release, which needs write access. The build job
+  # only reads the checkout; giving the token write access at workflow level keeps it simple and
+  # the build steps never touch it.
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -114,3 +117,140 @@ jobs:
           name: ${{ env.ARTIFACT_NAME }}-zip
           path: desktop/build/dist/*.zip
           if-no-files-found: error
+
+  # Publishes the release automatically once the tag is pushed.
+  #
+  # Deliberately no KWin plugin here: a KWin plugin is ABI-bound to the target machine's KWin and
+  # cannot be produced on a runner (see the note at the top of this file). The release ships
+  # build-kwin-plugin.sh instead, and the user builds the plugin where it will run.
+  release:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          # The notes list the commits since the previous tag, which needs the history and tags.
+          fetch-depth: 0
+
+      - name: Resolve the app version
+        id: meta
+        run: |
+          # Const.java is the single source of truth for the version, so the archive names below
+          # cannot drift from what the build actually produced.
+          ver=$(grep -oP 'new Version\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)' \
+                  core/src/cn/harryh/arkpets/Const.java | head -1 |
+                grep -oP '\d+' | paste -sd. -)
+          [ -n "$ver" ] || { echo "could not read the version from Const.java" >&2; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "resolved version: $ver"
+
+      - name: Collect the build artifacts
+        uses: actions/download-artifact@v6
+        with:
+          path: artifacts
+
+      - name: Stage the release files
+        run: |
+          set -euo pipefail
+          ver='${{ steps.meta.outputs.version }}'
+          mkdir -p release
+
+          # Each architecture built the same jar/zip names, so rename them per architecture or
+          # the two would collide in the release.
+          for arch in x86_64 aarch64; do
+            jar=$(find artifacts -name '*.jar' -path "*${arch}*" | head -1)
+            zip=$(find artifacts -name '*.zip' -path "*${arch}*" | head -1)
+            [ -n "$jar" ] || { echo "missing jar for $arch" >&2; exit 1; }
+            [ -n "$zip" ] || { echo "missing zip for $arch" >&2; exit 1; }
+            cp "$jar" "release/ArkPets-v${ver}-linux-${arch}.jar"
+            cp "$zip" "release/ArkPets-v${ver}-linux-${arch}.zip"
+          done
+
+          cp packaging/install-arkpets.sh   release/
+          cp packaging/INSTALL.md           release/
+          cp packaging/build-kwin-plugin.sh release/
+          chmod +x release/install-arkpets.sh release/build-kwin-plugin.sh
+
+          ls -la release
+          for f in release/*; do sha256sum "$f"; done
+
+      - name: Write the release notes
+        run: |
+          set -euo pipefail
+          ver='${{ steps.meta.outputs.version }}'
+          tag='${{ github.ref_name }}'
+          prev=$(git describe --tags --abbrev=0 "${tag}^" 2>/dev/null || true)
+
+          {
+            echo "ArkPets **${ver}** 的 Linux 构建（KDE Plasma / Wayland，实验性）。"
+            echo
+            echo "**x86_64 与 aarch64 同页发布**，请按本机架构选择包。"
+            echo
+            echo "| 文件 | 架构 | 说明 |"
+            echo "|:--|:--|:--|"
+            echo "| \`ArkPets-v${ver}-linux-x86_64.zip\` | x86_64 | app-image，自带 JRE |"
+            echo "| \`ArkPets-v${ver}-linux-x86_64.jar\` | x86_64 | fat jar，需 JDK 17+ |"
+            echo "| \`ArkPets-v${ver}-linux-aarch64.zip\` | aarch64 | app-image，自带 JRE |"
+            echo "| \`ArkPets-v${ver}-linux-aarch64.jar\` | aarch64 | fat jar，需 **JDK 21+** |"
+            echo "| \`build-kwin-plugin.sh\` | — | **在本机编译 KWin 插件**，含 ABI 校验 |"
+            echo "| \`install-arkpets.sh\` | — | 安装脚本 |"
+            echo "| \`INSTALL.md\` | — | 完整安装与故障排查说明 |"
+            echo
+            echo "## 安装"
+            echo
+            echo '```bash'
+            echo "unzip ArkPets-v${ver}-linux-<arch>.zip -d arkpets-pkg && cd arkpets-pkg"
+            echo "bash build-kwin-plugin.sh        # 必做：release 不附带 .so"
+            echo "bash install-arkpets.sh --with-demo-model"
+            echo '```'
+            echo
+            echo "装完**注销并重新登录**一次（KWin 只在会话启动时扫描插件目录），然后运行"
+            echo "\`~/.local/opt/ArkPets/start-arkpets.sh\`。"
+            echo
+            echo "> **本版不附带预编译的 KWin 插件。** 插件与本机 KWin 是 ABI 绑定的"
+            echo "> （libkwin 只导出部分符号，类成员也会在版本间变动），不存在通用二进制。"
+            echo "> 请务必先用 \`build-kwin-plugin.sh\` 在本机编译 —— 它会校验生成的插件"
+            echo "> 确实匹配本机 libkwin。"
+            echo
+            echo "## 本版改动"
+            echo
+            if [ -n "$prev" ]; then
+              echo "自 \`$prev\` 以来的提交："
+              echo
+              git log --no-merges --pretty=format:'- %s (%h)' "${prev}..${tag}" | head -60
+            else
+              echo "提交：\`$(git rev-parse --short HEAD)\`"
+            fi
+            echo
+            echo
+            echo "---"
+            echo
+            echo "安装细节、验证步骤与故障排查见 **INSTALL.md**。"
+          } > notes.md
+
+          cat notes.md
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag='${{ github.ref_name }}'
+          title='${{ github.ref_name }}'
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; updating its assets."
+            gh release upload "$tag" release/* --clobber
+            gh release edit "$tag" --notes-file notes.md --prerelease
+          else
+            gh release create "$tag" release/* \
+              --title "$title" \
+              --notes-file notes.md \
+              --prerelease
+          fi
+          gh release view "$tag" --json assets \
+            --jq '.assets[] | "  \(.name)  \(.size) bytes"' || true
+
