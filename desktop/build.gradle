@@ -77,6 +77,7 @@ ext {
     jarLibDir = layout.buildDirectory.dir("libs").get().toString()
     jarLibName = project.name + "-" + project.version
     jlinkDir = layout.buildDirectory.dir("jlink").get().toString()
+    // java.naming is needed by the StatusNotifierItem / DBusMenu tray backend.
     jlinkModuleList = "java.base,java.desktop,java.logging,java.management,java.naming,java.scripting,jdk.crypto.ec,jdk.localedata,jdk.management,jdk.security.auth,jdk.unsupported"
     jlinkLocalesList = "en-US,zh-CN"
     jpackageDir = layout.buildDirectory.dir("jpackage").get().toString()
